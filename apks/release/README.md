@@ -640,3 +640,28 @@ Debug 签名与车机现用 OTA 包一致。`clean :app:testDebugUnitTest :app:a
 本版不再生成无流派元数据歌曲的独立分类卡；这些歌曲仍在“全部歌曲”中，并通过真实文件夹分类访问。旧缓存里保存的“未分类”类别名会退回全库列表。
 
 发布与验收：发布前将线上 `latest.json` 备份为 `latest.json.bak-20261023-vc34`，再原子切换 versionCode 35 清单。按清单 `apkUrl` 实下载 HTTP 200，3,156,173 B；本地归档、NAS 静态根、公网下载和清单 SHA-256 四方一致：`6fb630bc470bd6cb958fc8827d4c299bc5570d874b850e758812d70556b9db69`。
+## vc36 = 3.2.25 — 已发布（2026-10-31）
+
+包：`ZSpaceCarPlayer-3.2.25-code36-debug.apk`，3,158,014 B，
+`sha256=787ca253885a19f1c4c6d3be85903101f34e13f7789bd0d7573c570911f893d2`。
+`aapt2` 核验 `versionCode=36`、`versionName=3.2.25`、`minSdk=18`、`targetSdk=28`；zipalign 通过，
+Debug 签名与车机现用 OTA 包一致。`clean :app:testDebugUnitTest :app:assembleDebug`：482 项测试 0 失败。
+
+本版把流畅档从服务端实时转码改为播 NAS 预转的 128kbps AAC 副本。原 `stream.mp3?static=false`
+响应是 `Transfer-Encoding: chunked` + `Accept-Ranges: none` + 无 Content-Length：磁盘缓存空转、
+断流不能续传、首字节 1.6~4.7 秒，且服务端忽略 `maxStreamingBitrate` 固定出 256kbps。副本走
+`static=true`，实测 `Content-Length=3816637`、`Accept-Ranges: bytes`、661 KB/s。有损原曲
+（mp3/m4a，本库中位 256kbps）直接作为自身的高品档与流畅档来源，不再重复转码。
+
+副本转码：`scripts/build-car-smooth-aac.sh`，全量 `total=796 ok=793 fail=0 skip=3`，产物 3.0GB，
+无 `.part` 残留。Jellyfin 侧新增只读挂载 `/tmp/zfsv3/sata1/15916258010/public/car-smooth:/media/car-smooth:ro`
+（compose 备份 `docker-compose.yml.bak-20261030-smooth`），并建「车载流畅」音乐库；扫描后全库音频
+2,197 条，主歌单仍 796 条且零副本混入，副本配对 796/796。
+
+同期修复：预取让位冷却随连续让位次数递增（实测四分钟内乒乓 9 轮）、环形窗口按流形态分配
+（转码流与预取源 4MB）、转码流不挂磁盘缓存、手动上报先按 64KB 预算裁剪 `diagLog` 再拼串、
+每份上报新增堆快照字段。
+
+发布与验收：发布前将线上 `latest.json` 备份为 `latest.json.bak-20261031-vc35`，再原子切换
+versionCode 36 清单。按清单 `apkUrl` 实下载 HTTP 200，3,158,014 B；本地归档、NAS 静态根、
+公网下载和清单 SHA-256 四方一致：`787ca253885a19f1c4c6d3be85903101f34e13f7789bd0d7573c570911f893d2`。
