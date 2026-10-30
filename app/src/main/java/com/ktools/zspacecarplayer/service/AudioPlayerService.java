@@ -239,6 +239,18 @@ public class AudioPlayerService extends Service {
     private volatile String prefetchedNextUrl = null;
     /** 预取因当前曲饥饿而让位的上次时刻 (2026-10-14 避免弱网下反复乒乓打断当前曲) */
     private volatile long lastPrefetchYieldAtMs = 0L;
+    /**
+     * 连续让位的次数 (2026-10-30 真车复盘)。
+     *
+     * <p>当晚 21:17~21:21 的面包屑是一条干净的乒乓死循环：预取 → 当前曲 starving → 让位作废 →
+     * 10 秒冷却一过就重建 → 又 starving。四分钟里重复 9 轮，每轮都重新分配一个环形数组、
+     * 重新发一条上游连接、重新拉 2MB，而当前曲的带宽被反复抢走 —— 车主体感就是「一直卡」。
+     *
+     * <p>根因是固定的 10 秒冷却把「当前曲本来就没富余」这件事当成了瞬时抖动。连续让位说明链路
+     * 在当前档位下<b>不足以同时供给两首</b>，这时继续按 10 秒重试只是拿当前曲的流畅去赌。
+     * 所以让位次数越多冷却越长，链路恢复健康（不再让位）后清零。
+     */
+    private volatile int prefetchYieldStreak = 0;
 
     /**
      * 二分排查开关: false = 完全旁路本轮新增的全景/混响代码。
@@ -969,19 +981,27 @@ public class AudioPlayerService extends Service {
             abortPrefetchById(prefetchedNextSongId);
             prefetchedNextUrl = null;
             lastPrefetchYieldAtMs = SystemClock.elapsedRealtime();
+            prefetchYieldStreak++;
             Log.w(TAG, "prefetch yielded to current song (starving=" + starving
-                    + " prefill=" + prefillInProgress + ")");
+                    + " prefill=" + prefillInProgress + " streak=" + prefetchYieldStreak + ")");
             long[] pfCost = HttpProxyServer.getInstance().getUpstreamCost(prefetchedNextUrl);
             CrashMonitor.breadcrumb("buffer", "prefetch yielded starving=" + starving
                     + " prefill=" + prefillInProgress + " song=" + current.getName()
+                    + " streak=" + prefetchYieldStreak
                     + (pfCost == null ? "" : " pfConns=" + pfCost[0] + " pfSocket=" + pfCost[1]
                             + "B pfDisk=" + pfCost[3] + "B"));
             prefetchedNextSongId = null;
             return;
         }
 
-        // 避让冷却：刚因为当前曲饥饿让位过（10秒内），禁止立即死灰复燃，避免当前曲尾部频繁被抢带宽
-        if (SystemClock.elapsedRealtime() - lastPrefetchYieldAtMs < 10000L) {
+        // 避让冷却：刚因为当前曲饥饿让位过，禁止立即死灰复燃，避免当前曲尾部频繁被抢带宽。
+        // 冷却按连续让位次数递增 (2026-10-30)：固定 10 秒等于把「当前曲本来就没富余」当成瞬时抖动，
+        // 结果是每 10 秒重建一次预取、再把当前曲抢饿，四分钟能乒乓 9 轮。
+        //
+        // 计数只在换歌时清零（见 invalidateStalePrefetch），绝不按「已经过了一段时间」或
+        // 「此刻当前曲健康」清零：冷却期内没有预取在抢带宽，当前曲当然是健康的——那恰恰是
+        // 「没人竞争」这个假象，不是链路真的恢复了。按它清零会让升级冷却永远到不了高位。
+        if (SystemClock.elapsedRealtime() - lastPrefetchYieldAtMs < prefetchYieldCooldownMs()) {
             return;
         }
 
@@ -1013,11 +1033,23 @@ public class AudioPlayerService extends Service {
         String pfId = prefetchedNextSongId;
         prefetchedNextSongId = null;
         prefetchedNextUrl = null;
+        prefetchYieldStreak = 0; // 换歌了：上一首的「链路养不起两首」结论不延续到这一首
         if (pfId == null) return;
         if (newSong != null && pfId.equals(newSong.getId())) {
             return; // 预取的正是这首：保留，obtainSource 会命中复用，无缝起播
         }
         abortPrefetchById(pfId);
+    }
+
+    /**
+     * 预取让位后的冷却时长（按连续让位次数递增）。
+     *
+     * <p>2026-10-30 真车：固定 10 秒冷却把「当前曲本来就没富余」当成瞬时抖动，于是
+     * 预取 → 当前曲饥饿 → 让位 → 10 秒后重建 → 又饥饿，四分钟乒乓 9 轮。
+     * 递增规则见 {@link BufferingPolicy#prefetchYieldCooldownMs(int)}。
+     */
+    private long prefetchYieldCooldownMs() {
+        return BufferingPolicy.prefetchYieldCooldownMs(prefetchYieldStreak);
     }
 
     private void abortPrefetchById(String songId) {
@@ -1131,8 +1163,9 @@ public class AudioPlayerService extends Service {
     }
 
     /**
-     * 起播/预取实际用的 URL：无损档沿用原件/服务端 FLAC，高品档使用已映射的 AAC 副本，流畅档使用
-     * 服务端 MP3 转码（实测 256kbps）。档位由车主手选，<b>没有任何自动切换路径</b>。
+     * 起播/预取实际用的 URL：无损档沿用原件，高品档用已映射的 512k AAC 副本，
+     * 流畅档用已映射的 128k AAC 副本（副本缺失才退回服务端实时转码）。
+     * 档位由车主手选，<b>没有任何自动切换路径</b>。
      *
      * <p>只影响**下一首**：中途换 URL 一定断音。代价说清楚——若档位恰好在"预取之后、消费之前"翻转，
      * 作废会打空、那次预取白做（由 {@code MAX_SOURCES} 淘汰兜住），不会播错内容。
@@ -1142,12 +1175,13 @@ public class AudioPlayerService extends Service {
         if (itemId == null || itemId.isEmpty()) return "";
         int tier = getStreamTier();
         String url = client.getStreamUrlForTier(itemId, song.getStreamUrl(), tier,
-                song.getHighQualityItemId());
+                song.getHighQualityItemId(), song.getSmoothItemId());
         if (tier == StreamTier.HIGH) {
             CrashMonitor.breadcrumb("play", "start on high tier id=" + itemId
                     + " mapped=" + !song.getHighQualityItemId().isEmpty());
         } else if (tier == StreamTier.SMOOTH) {
             CrashMonitor.breadcrumb("play", "start on smooth tier (user picked) id=" + itemId
+                    + " mapped=" + !song.getSmoothItemId().isEmpty()
                     + " est=" + rateGovernor.getLastWindowBytesPerSec() + "B/s");
         }
         return url;
@@ -1169,7 +1203,7 @@ public class AudioPlayerService extends Service {
                 }
             }
         }
-        return client.getStreamUrlForTier(songId, null, getStreamTier(), "");
+        return client.getStreamUrlForTier(songId, null, getStreamTier(), "", "");
     }
 
     private void startForegroundServiceNotification(String title, String content) {

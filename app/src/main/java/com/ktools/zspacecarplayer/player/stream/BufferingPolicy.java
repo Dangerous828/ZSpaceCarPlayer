@@ -204,18 +204,41 @@ public final class BufferingPolicy {
 
     /**
      * 预取源的 <b>eager 下载目标</b>（不是环形数组容量）：预取期只把下一首预下载这么多就让
-     * 下载线程休眠，绝不 free-slide 把整首下完去和当前曲抢带宽。环形数组本身仍按整窗 8MB 分配
-     * （见 {@code BufferedHttpSource} 5 参构造 / {@code HttpProxyServer.prefetch} 的说明），
-     * 这样预取源晋升为当前曲后仍有完整 8MB 抗抖余量，而非被 2MB 小窗「打穿」。
+     * 下载线程休眠，绝不 free-slide 把整首下完去和当前曲抢带宽。环形数组按
+     * {@link #PREFETCH_RING_BYTES} 分配（见 {@code HttpProxyServer.prefetch}），
+     * 这样预取源晋升为当前曲后仍有 4MB 抗抖余量，而非被 2MB 小窗「打穿」。
      */
     public static final int PREFETCH_CAPACITY_BYTES = 2 * 1024 * 1024;
     /**
-     * 数据源上限：当前曲 8MB + 下一首预取 8MB（eager 只拉 2MB）= 最坏 16MB，与本项目历史
-     * 已验证安全的堆占用持平（曾触碰堆红线，故不再上探到 3×8MB=24MB）。
+     * 数据源上限：当前曲 + 下一首预取 = 2 条。
      * 淘汰逻辑保证「正在播的当前源（有读者）」与「刚预取的下一首源」都不被淘汰；
      * 若当前曲自身 fork 出两个源占满表，预取会被跳过——这是尽力而为的优化，跳过不是回归。
      */
     public static final int MAX_SOURCES = 2;
+
+    // ------------------------------------------------------------------ //
+    //  环形窗口容量：按流形态分配，不再一律 16MB (2026-10-30 真车复盘)
+    // ------------------------------------------------------------------ //
+    //
+    // 16MB 那个数是按「无损原件直传、约 150KB/s」定的：8MB 只能垫 50 秒，16MB 垫到 100 秒。
+    // 但真车上真正在跑的三类流里，只有一类吃得到这个余量，另外两类纯属白占堆：
+    //
+    //   ① 原件直传 / 高品 AAC 副本（static=true，有 Content-Length、认 Range）：垫得越厚越抗抖，
+    //      16MB 有价值 —— 而这类流同一时刻只会有一条在播。
+    //   ② 流畅档 chunked 转码（static=false）：不认 Range、无总长，窗口再大也换不来续传；
+    //      窗口一满下载就背压停摆，余量只剩「多垫几十秒」这一项收益，4MB（约 40 秒@100KB/s）
+    //      已经够用，省下的 12MB 直接落在堆上。
+    //   ③ 预取源：eager 期只拉 {@link #PREFETCH_CAPACITY_BYTES}（2MB）就休眠，只有被读者接管后
+    //      才需要整窗。可 2026-10-30 21:17~21:21 那四分钟里，预取被「饥饿让位」反复作废重建
+    //      9 轮，每轮都按 16MB 分配；而 {@code BufferedHttpSource} 的 ring 是 final byte[]，
+    //      {@code close()} 不释放、只能等 GC。这一串 16MB 的短命数组是那次进程被 LMK 杀掉
+    //      （exitReason=killed）最可疑的堆压力来源。
+    //
+    // 预取源因此按 4MB 分配：eager 目标 2MB 不变（省带宽的意图保留），接管后 4MB 也能垫约 40 秒。
+    /** 预取源的环形窗口容量。与 eager 下载目标 {@link #PREFETCH_CAPACITY_BYTES}（2MB）分开。 */
+    public static final int PREFETCH_RING_BYTES = 4 * 1024 * 1024;
+    /** 流畅档（服务端 chunked 转码、不认 Range）的环形窗口容量。 */
+    public static final int SMOOTH_TIER_RING_BYTES = 4 * 1024 * 1024;
     /** 触发预取的健康阈值：领先秒数 ≥ 该值才允许抢带宽（见 {@link #shouldPrefetchNext}）。 */
     public static final long PREFETCH_LEAD_SECONDS = 15L;
     /** 当前曲接近结尾阈值：剩余 ≤ 该秒数时允许预取（马上要切歌）。 */
@@ -248,9 +271,64 @@ public final class BufferingPolicy {
         return PREFETCH_CAPACITY_BYTES;
     }
 
+    /** 预取源的环形窗口容量（字节）。见 {@link #PREFETCH_RING_BYTES} 的由来。 */
+    public static int prefetchRingBytes() {
+        return PREFETCH_RING_BYTES;
+    }
+
+    /**
+     * 这条取流 URL 是不是「服务端现转」的流（{@code static=false}）。
+     *
+     * <p>判据只看 URL 契约，不看响应头：实测（2026-10-30 拿车机上报里的 URL 直打服务端）
+     * {@code stream.mp3} / {@code stream.m4a} / {@code stream.aac} 带 {@code static=false} 时
+     * 一律 {@code Transfer-Encoding: chunked} + {@code Accept-Ranges: none} + 无 Content-Length，
+     * 而带 {@code static=true} 的原件与预转副本都有总长且认 Range。
+     *
+     * <p>之所以要提前判、而不是等首包：建源那一刻就得定环形窗口大小，而 capacity 是 final。
+     */
+    public static boolean isTranscodeStream(String url) {
+        if (url == null) {
+            return false;
+        }
+        // 本地代理会把整条远端 URL 编码进 u= 参数，两种形态都要认
+        String lower = url.toLowerCase(java.util.Locale.US);
+        return lower.contains("static=false") || lower.contains("static%3dfalse");
+    }
+
+    /** 当前曲的环形窗口容量：转码流给 {@link #SMOOTH_TIER_RING_BYTES}，其余用原件档容量。 */
+    public static int ringBytesForStream(String url, int losslessCapacityBytes) {
+        return isTranscodeStream(url) ? SMOOTH_TIER_RING_BYTES : losslessCapacityBytes;
+    }
+
     /** 数据源上限（当前曲 + 预取 + slack）。 */
     public static int maxSources() {
         return MAX_SOURCES;
+    }
+
+    /** 预取让位的基准冷却（ms）。 */
+    public static final long PREFETCH_YIELD_COOLDOWN_MS = 10_000L;
+    /** 冷却随连续让位次数翻倍的上限：超过这个次数就认为当前链路在本档位下养不起两首。 */
+    public static final int PREFETCH_YIELD_STREAK_CAP = 5;
+
+    /**
+     * 预取让位后的冷却时长（按连续让位次数递增）。
+     *
+     * <p>2026-10-30 真车：固定 10 秒冷却把「当前曲本来就没富余」当成瞬时抖动，于是
+     * 预取 → 当前曲饥饿 → 让位 → 10 秒后重建 → 又饥饿，四分钟乒乓 9 轮。每轮都重新分配
+     * 环形数组、重发上游连接、重拉 2MB，当前曲被反复抢走带宽。
+     *
+     * <p>递增规则：10s → 20s → 40s → 80s → 160s（封顶 {@link #PREFETCH_YIELD_STREAK_CAP} 次翻倍）。
+     * 连续让位越多，说明这条链路越撑不起「边播边预取」，就越该把带宽全留给当前曲。
+     * 只要有一轮没让位（当前曲重新健康），调用方就把计数清零，冷却退回 10 秒。
+     *
+     * @param streak 连续让位次数（0 或 1 都返回基准冷却）
+     */
+    public static long prefetchYieldCooldownMs(int streak) {
+        if (streak <= 1) {
+            return PREFETCH_YIELD_COOLDOWN_MS;
+        }
+        int shift = Math.min(streak - 1, PREFETCH_YIELD_STREAK_CAP);
+        return PREFETCH_YIELD_COOLDOWN_MS << shift;
     }
 
     /**

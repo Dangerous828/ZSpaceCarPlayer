@@ -311,7 +311,14 @@ public final class HttpProxyServer {
         }
     }
 
-    /** 给新建的源挂上磁盘缓存（关着就是 dir=null，完全不碰盘）。 */
+    /**
+     * 给新建的源挂上磁盘缓存（关着就是 dir=null，完全不碰盘）。
+     *
+     * <p><b>转码流不挂缓存 (2026-10-30)</b>：{@code static=false} 的流是 chunked、无 Content-Length，
+     * 而 {@code StreamDiskCache} 的键与洞判定都要求总长已知，挂上去只会空转——真车上报里
+     * {@code disk=0B stored=0B discarded=0B} 就是这个空转的证据，而且每次都白建一份缓存对象。
+     * 这类流本来也不可能靠缓存复用（内容每次转码都不一样）。
+     */
     private void attachDiskCache(BufferedHttpSource created) {
         java.io.File dir;
         long cap;
@@ -319,9 +326,13 @@ public final class HttpProxyServer {
             dir = diskCacheDir;
             cap = diskCacheLimitBytes;
         }
-        if (dir != null && cap > 0L) {
-            created.enableDiskCache(dir, cap);
+        if (dir == null || cap <= 0L) {
+            return;
         }
+        if (BufferingPolicy.isTranscodeStream(created.getUrl())) {
+            return; // 转码流无总长，缓存层只会空转
+        }
+        created.enableDiskCache(dir, cap);
     }
 
     /** 环形窗口是否还有余量（饱和=背压，此时任何速率样本都不代表链路能力）。无活动源返回 false。 */
@@ -372,10 +383,14 @@ public final class HttpProxyServer {
      * 预取「下一首」：为 remoteUrl 建一个预取源并预热下载线程，eager 下载到
      * {@link BufferingPolicy#prefetchCapacityBytes()}（约 2MB）即休眠，绝不 free-slide 抢当前曲带宽。
      *
-     * 关键一：**环形数组按整窗 {@link BufferedHttpSource#DEFAULT_CAPACITY_BYTES}（16MB）分配**，
+     * 关键一：**环形数组按 {@link BufferingPolicy#prefetchRingBytes()}（4MB）分配**，
      * 只把 <b>eager 下载目标</b>压到 2MB（见 BufferedHttpSource 5 参构造的解耦说明）。因为容量是
      * final，若这里按 2MB 建环，将来这首晋升为当前曲就只能在 2MB 窗上滚动——重蹈「2MB 被打穿」的
-     * 卡顿。整窗分配 + 小 eager 目标 = 预取期省带宽、接管后仍有完整 8MB 抗抖余量。
+     * 卡顿。整窗分配 + 小 eager 目标 = 预取期省带宽、接管后仍有 4MB 抗抖余量。
+     *
+     * <p><b>为什么不再是 16MB（2026-10-30 真车复盘）</b>：21:17~21:21 那四分钟里预取被「饥饿让位」
+     * 反复作废重建 9 轮，每轮都按 16MB 分配，而 ring 是 final byte[]、close() 不释放只能等 GC；
+     * 当晚进程随后被 LMK 杀掉。预取绝大多数时候只跑到 2MB eager 目标就休眠，4MB 环已经留了一倍余量。
      *
      * 关键二：**不 addRef、不占读者位**（复用「无读者也预填」特性），因此不会打乱引用计数；
      * 将来真正播放这首时 {@link #obtainSource} 会按 URL + 窗口近邻命中同一个源，无缝起播。
@@ -403,12 +418,13 @@ public final class HttpProxyServer {
                 return;
             }
             BufferedHttpSource created = new BufferedHttpSource(
-                    remoteUrl, BufferedHttpSource.DEFAULT_CAPACITY_BYTES, 0L, true,
+                    remoteUrl, BufferingPolicy.prefetchRingBytes(), 0L, true,
                     BufferingPolicy.prefetchCapacityBytes());
             attachDiskCache(created);
             sources.put(remoteUrl + "#pf" + (forkSeq++), created);
-            Log.i(TAG, "prefetch source created (full 8MB ring, eager target "
-                    + (BufferingPolicy.prefetchCapacityBytes() / 1024) + "KB): " + remoteUrl);
+            Log.i(TAG, "prefetch source created (ring " + (BufferingPolicy.prefetchRingBytes() / 1024)
+                    + "KB, eager target " + (BufferingPolicy.prefetchCapacityBytes() / 1024)
+                    + "KB): " + remoteUrl);
             purgeIdleSources(created);
         }
     }
@@ -665,7 +681,12 @@ public final class HttpProxyServer {
                     evictIdleForNewSource(true);
                 }
             }
-            BufferedHttpSource created = new BufferedHttpSource(remoteUrl, requestStart < 0 ? 0 : requestStart);
+            // 容量按流形态定 (2026-10-30)：转码流（static=false，chunked 且不认 Range）给 4MB 就够，
+            // 大窗口换不来续传，只会白占堆。fork 源同样走这条，避免每次 fork 再吃一个 16MB。
+            int ringBytes = BufferingPolicy.ringBytesForStream(
+                    remoteUrl, BufferedHttpSource.DEFAULT_CAPACITY_BYTES);
+            BufferedHttpSource created = new BufferedHttpSource(
+                    remoteUrl, ringBytes, requestStart < 0 ? 0 : requestStart);
             attachDiskCache(created);
             boolean isFork = false;
             for (BufferedHttpSource s : sources.values()) {

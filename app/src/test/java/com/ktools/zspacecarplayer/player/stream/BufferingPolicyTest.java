@@ -230,14 +230,85 @@ public class BufferingPolicyTest {
 
     @Test
     public void prefetchCapacityAndMaxSources() {
-        // prefetchCapacityBytes() 现在是「预取期 eager 下载目标」(2MB)，不是环形数组容量。
+        // prefetchCapacityBytes() 是「预取期 eager 下载目标」(2MB)，不是环形数组容量。
         assertEquals(2 * 1024 * 1024, BufferingPolicy.prefetchCapacityBytes());
-        // 当前曲 8MB + 下一首预取 8MB(整窗分配, eager 只拉 2MB) = 最坏 16MB，
-        // 与历史已验证安全的堆占用持平（不再上探到 3×8MB=24MB 触碰堆红线）。
         assertEquals(2, BufferingPolicy.maxSources());
-        // eager 目标必须严格小于整窗容量：这才是「预取期省带宽、接管后升到完整 8MB 抗抖余量」的关键。
-        assertTrue("预取 eager 目标必须小于默认整窗，才叫‘防御式’",
-                BufferingPolicy.prefetchCapacityBytes() < BufferedHttpSource.DEFAULT_CAPACITY_BYTES);
+        // eager 目标必须严格小于环形容量：这才是「预取期省带宽、接管后升到完整抗抖余量」的关键。
+        assertTrue("预取 eager 目标必须小于环形容量，才叫‘防御式’",
+                BufferingPolicy.prefetchCapacityBytes() < BufferingPolicy.prefetchRingBytes());
+    }
+
+    /**
+     * 环形窗口按流形态分配 (2026-10-30 真车复盘)。
+     *
+     * 预取源曾被按 16MB 分配，而当晚预取被「饥饿让位」反复作废重建 9 轮，ring 又是 final
+     * byte[]、close() 不释放只能等 GC —— 这串 16MB 短命数组是进程随后被 LMK 杀掉最可疑的
+     * 堆压力来源。现在预取 4MB、转码流 4MB、只有原件/高品副本用 16MB。
+     */
+    @Test
+    public void ringCapacityFollowsStreamShape() {
+        assertEquals(4 * 1024 * 1024, BufferingPolicy.prefetchRingBytes());
+        assertEquals(4 * 1024 * 1024, BufferingPolicy.SMOOTH_TIER_RING_BYTES);
+        // 预取环必须显著小于原件整窗，否则又回到白占堆的老路
+        assertTrue(BufferingPolicy.prefetchRingBytes() < BufferedHttpSource.DEFAULT_CAPACITY_BYTES);
+
+        int lossless = BufferedHttpSource.DEFAULT_CAPACITY_BYTES;
+        // 转码流（static=false）：大窗口换不来续传，给 4MB
+        assertEquals(BufferingPolicy.SMOOTH_TIER_RING_BYTES,
+                BufferingPolicy.ringBytesForStream(
+                        "http://h/music/Audio/x/stream.mp3?api_key=k&static=false&maxStreamingBitrate=128000",
+                        lossless));
+        // 本地代理形态：整条 URL 被编码进 u= 参数，也必须认得出来
+        assertEquals(BufferingPolicy.SMOOTH_TIER_RING_BYTES,
+                BufferingPolicy.ringBytesForStream(
+                        "http://127.0.0.1:1234/stream?u=http%3A%2F%2Fh%2FAudio%2Fx%2Fstream.mp3"
+                                + "%3Fapi_key%3Dk%26static%3Dfalse", lossless));
+        // 原件 / 高品预转副本（static=true）：垫厚有价值，保持整窗
+        assertEquals(lossless, BufferingPolicy.ringBytesForStream(
+                "http://h/music/Audio/x/stream.m4a?api_key=k&static=true", lossless));
+        // 服务端实时 FLAC 转码（static=false&audioCodec=flac）同样是 chunked，按转码流处理
+        assertEquals(BufferingPolicy.SMOOTH_TIER_RING_BYTES, BufferingPolicy.ringBytesForStream(
+                "http://h/music/Audio/x/stream.flac?api_key=k&static=false&audioCodec=flac",
+                lossless));
+    }
+
+    @Test
+    public void isTranscodeStreamDetectsStaticFalse() {
+        assertTrue(BufferingPolicy.isTranscodeStream(
+                "http://h/music/Audio/x/stream.mp3?api_key=k&static=false"));
+        assertTrue(BufferingPolicy.isTranscodeStream(
+                "http://h/Audio/x/stream.flac?api_key=k&static=false&audioCodec=flac"));
+        assertTrue("代理编码形态也要认", BufferingPolicy.isTranscodeStream(
+                "http://127.0.0.1:1/stream?u=http%3A%2F%2Fh%2Fstream.mp3%3Fstatic%3Dfalse"));
+        assertFalse(BufferingPolicy.isTranscodeStream(
+                "http://h/music/Audio/x/stream.m4a?api_key=k&static=true"));
+        assertFalse(BufferingPolicy.isTranscodeStream(null));
+    }
+
+    /**
+     * 预取让位冷却随连续让位递增 (2026-10-30 真车)。
+     *
+     * 固定 10 秒冷却把「当前曲本来就没富余」当成瞬时抖动，于是预取 → 当前曲饥饿 → 让位 →
+     * 10 秒后重建 → 又饥饿，四分钟乒乓 9 轮。连续让位越多，冷却越长。
+     */
+    @Test
+    public void prefetchYieldCooldownGrowsWithStreak() {
+        assertEquals(10_000L, BufferingPolicy.prefetchYieldCooldownMs(0));
+        assertEquals(10_000L, BufferingPolicy.prefetchYieldCooldownMs(1));
+        assertEquals(20_000L, BufferingPolicy.prefetchYieldCooldownMs(2));
+        assertEquals(40_000L, BufferingPolicy.prefetchYieldCooldownMs(3));
+        assertEquals(80_000L, BufferingPolicy.prefetchYieldCooldownMs(4));
+        assertEquals(160_000L, BufferingPolicy.prefetchYieldCooldownMs(5));
+        // 封顶：再多次让位也不无限翻倍（320s 才封顶，见 STREAK_CAP 语义）
+        assertEquals(320_000L, BufferingPolicy.prefetchYieldCooldownMs(6));
+        assertEquals(320_000L, BufferingPolicy.prefetchYieldCooldownMs(99));
+        // 单调不减
+        long prev = 0L;
+        for (int i = 0; i <= 8; i++) {
+            long v = BufferingPolicy.prefetchYieldCooldownMs(i);
+            assertTrue("冷却必须单调不减 streak=" + i, v >= prev);
+            prev = v;
+        }
     }
 
     @Test
