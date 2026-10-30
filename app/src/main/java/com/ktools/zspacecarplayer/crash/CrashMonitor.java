@@ -727,6 +727,7 @@ public final class CrashMonitor {
         report.put("model", Build.MODEL);
         report.put("deviceUptimeMs", SystemClock.elapsedRealtime());
         report.put("processUptimeMs", SystemClock.elapsedRealtime() - installedAtRealtime);
+        appendHeapSnapshot(report);
         synchronized (sContext) {
             for (Map.Entry<String, String> e : sContext.entrySet()) {
                 report.put("ctx_" + e.getKey(), e.getValue());
@@ -734,6 +735,47 @@ public final class CrashMonitor {
         }
         report.addBreadcrumbs(CrashBreadcrumbs.snapshot());
         return report;
+    }
+
+    /**
+     * 堆快照 (2026-10-30)：真车两次「点几次上报后闪退」的 exitReason 都是 {@code killed}
+     * —— 设备没重启、进程却没了，也就是被系统回收（LMK）。可当时报告里没有任何内存数字，
+     * 只能靠「切歌时新建 16MB 环形数组 + 上报又复制一份 195KB 报告」这种间接推断。
+     *
+     * <p>这里把三个数直接写进每份报告，下次闪退就能当场证伪或证实内存假设：
+     * <ul>
+     *   <li>{@code heapUsedBytes} / {@code heapMaxBytes}：占了多少、上限多少，比值就是压力；</li>
+     *   <li>{@code heapFreeBytes}：还剩多少可分配（{@code maxMemory - totalMemory + freeMemory}），
+     *       这个数直接对应「下一次 16MB 分配会不会失败」；</li>
+     *   <li>{@code nativeHeapAllocatedBytes}：老车机上 native 解码器与 byte[] 之外的占用，
+     *       LMK 判的是整个进程 RSS，只看 Java 堆会漏掉一半。</li>
+     * </ul>
+     *
+     * <p>全部取自 {@code Runtime}/{@code Debug}，不分配对象、不加锁，异常一律吞掉——
+     * 诊断代码绝不能成为新的故障源。
+     */
+    private void appendHeapSnapshot(CrashReport report) {
+        try {
+            Runtime rt = Runtime.getRuntime();
+            long max = rt.maxMemory();
+            long total = rt.totalMemory();
+            long free = rt.freeMemory();
+            long used = total - free;
+            report.put("heapMaxBytes", max);
+            report.put("heapTotalBytes", total);
+            report.put("heapUsedBytes", used);
+            // 剩余可分配量：真正决定「下一次大数组会不会 OOM」的那个数
+            report.put("heapFreeBytes", max - total + free);
+            report.put("heapUsedPercent", max > 0 ? (int) (used * 100L / max) : -1);
+        } catch (Throwable ignored) {
+            // 内存读数失败不影响报告本身
+        }
+        try {
+            // API 18 可用；只统计本进程，单位字节
+            report.put("nativeHeapAllocatedBytes",
+                    android.os.Debug.getNativeHeapAllocatedSize());
+        } catch (Throwable ignored) {
+        }
     }
 
     private String obtainDeviceId() {
@@ -856,9 +898,13 @@ public final class CrashMonitor {
         if (source != null) {
             report.put("triggerSource", source);
         }
+        // 先定体积再拼串 (2026-10-30)：原实现是「先把 190KB diagLog + logcat 全拼进 body，
+        // 再检查体积，超了才丢 logcat」——峰值白付两份。真车那两次「点几次上报后闪退」
+        // 期间 diagLog 已涨到 189KB，这份多余峰值正是压在堆顶上的那一下。
+        // 现在按剩余预算裁剪 diagLog，拼串只做一次。
         String diag = DiagLog.content();
         if (diag != null && diag.trim().length() > 0) {
-            report.put("diagLog", diag);
+            report.put("diagLog", CrashReport.clampDiagLog(diag));
         }
         // 手动上报也带上 crash 缓冲区的 logcat 尾巴 (崩溃信号行在重启后仍保留, 是现场铁证)
         report.setLogcat(readLogcat());

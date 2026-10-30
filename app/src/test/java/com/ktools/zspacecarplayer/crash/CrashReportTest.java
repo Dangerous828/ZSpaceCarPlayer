@@ -416,6 +416,43 @@ public class CrashReportTest {
         return count;
     }
 
+    // ------------------------------------------------- 手动上报 diagLog 裁剪
+
+    /**
+     * diagLog 裁剪 (2026-10-30)：原实现先拼 190KB 再检查体积，峰值白付两份；
+     * 真车那两次「点几次上报后闪退」期间 diagLog 已涨到 189KB。
+     */
+    @Test
+    public void clampDiagLogKeepsTailAndRespectsBudget() {
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < 20000; i++) {
+            sb.append("10-30 21:0").append(i % 10).append(":00.000 [play] line ").append(i).append('\n');
+        }
+        String big = sb.toString();
+        Assert.assertTrue("构造的样本必须超过预算", big.length() > CrashReport.DIAG_LOG_MAX_CHARS);
+
+        String clamped = CrashReport.clampDiagLog(big);
+        Assert.assertTrue("裁剪后不得超过预算 + 提示行",
+                clamped.length() <= CrashReport.DIAG_LOG_MAX_CHARS + 64);
+        Assert.assertTrue("必须带裁剪提示", clamped.startsWith("…(前段"));
+        // 尾部保留：最后一行必须在
+        Assert.assertTrue("最后一行必须保留", clamped.endsWith("line 19999\n"));
+        // 截断落在整行边界：裁剪后第一行必须是完整的一行，不能是半行
+        int firstNl = clamped.indexOf('\n');
+        String firstLine = clamped.substring(0, firstNl);
+        Assert.assertTrue("裁剪提示行之后必须是完整日志行: " + firstLine,
+                firstLine.contains("已裁剪"));
+        String secondLine = clamped.substring(firstNl + 1, clamped.indexOf('\n', firstNl + 1));
+        Assert.assertTrue("整行边界被破坏: " + secondLine, secondLine.startsWith("10-30 "));
+    }
+
+    @Test
+    public void clampDiagLogPassesSmallInputThrough() {
+        String small = "10-30 21:00:00.000 [play] ok\n";
+        Assert.assertSame("未超预算必须原样返回", small, CrashReport.clampDiagLog(small));
+        Assert.assertNull(CrashReport.clampDiagLog(null));
+    }
+
     private static String head(String s) {
         return s.length() > 120 ? s.substring(0, 120) : s;
     }

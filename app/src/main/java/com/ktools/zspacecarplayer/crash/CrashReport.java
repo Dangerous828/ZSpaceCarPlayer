@@ -89,6 +89,36 @@ public final class CrashReport {
         return this;
     }
 
+    /** 手动上报的 diagLog 字符上限。见 {@link #clampDiagLog(String)}。 */
+    static final int DIAG_LOG_MAX_CHARS = 64 * 1024;
+
+    /**
+     * 按预算裁剪 diagLog，保留<b>尾部</b>（越靠近上报时刻的行越有价值）。
+     *
+     * <p>2026-10-30 真车：{@link DiagLog#content()} 会拼 96KB(diag.log.1) + 96KB(diag.log)
+     * ≈ 190KB，而原实现是「先把这份 190KB 全拼进 body，再检查体积，超了才丢 logcat」——
+     * 峰值白付两份。真车那两次「点几次上报后闪退」期间 diagLog 已经涨到 189KB，
+     * 这份多余峰值正压在堆顶。这里先按预算裁到 64KB 再拼串，只做一次。
+     *
+     * <p>截断从整行边界起，不把一行日志劈成两半；裁剪了多少字符会写在开头的提示行里，
+     * 服务端一眼能看出这份日志不完整。
+     */
+    static String clampDiagLog(String diag) {
+        if (diag == null) {
+            return null;
+        }
+        if (diag.length() <= DIAG_LOG_MAX_CHARS) {
+            return diag;
+        }
+        int cut = diag.length() - DIAG_LOG_MAX_CHARS;
+        // 从整行边界起，避免把一行日志劈成两半
+        int nl = diag.indexOf('\n', cut);
+        if (nl > 0 && nl < diag.length() - 1) {
+            cut = nl + 1;
+        }
+        return "…(前段 " + cut + " 字符已裁剪)…\n" + diag.substring(cut);
+    }
+
     public String toJson() {
         StringBuilder sb = new StringBuilder(1024 + stackTrace.length() + logcat.length());
         sb.append('{');
