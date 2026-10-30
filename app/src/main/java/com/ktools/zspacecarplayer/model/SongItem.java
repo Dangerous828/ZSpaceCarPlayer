@@ -13,6 +13,8 @@ public class SongItem implements Serializable {
     private String streamUrl;
     /** 512kbps AAC 高品档对应的 Jellyfin item id；没有副本时为空。 */
     private String highQualityItemId = "";
+    /** 流畅档副本条目 Id（NAS 预转 128kbps AAC），空串 = 无副本。见 {@link #getSmoothItemId()}。 */
+    private String smoothItemId = "";
     private boolean isFavorite;
     private int playCount;
 
@@ -111,6 +113,21 @@ public class SongItem implements Serializable {
 
     public void setHighQualityItemId(String itemId) {
         this.highQualityItemId = itemId != null ? itemId : "";
+    }
+
+    /**
+     * 流畅档副本条目 Id（NAS 预转的 128kbps AAC）。
+     *
+     * <p>2026-10-30 起流畅档不再走服务端实时转码（那条流是 chunked、不认 Range、无总长），
+     * 改为播这条有 Content-Length、可续传可缓存的预转副本。空串表示这首没有副本，
+     * 取流时退回服务端转码。
+     */
+    public String getSmoothItemId() {
+        return smoothItemId != null ? smoothItemId : "";
+    }
+
+    public void setSmoothItemId(String itemId) {
+        this.smoothItemId = itemId != null ? itemId : "";
     }
 
     public boolean isFavorite() {

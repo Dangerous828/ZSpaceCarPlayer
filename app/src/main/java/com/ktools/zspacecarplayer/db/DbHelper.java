@@ -7,7 +7,7 @@ import android.database.sqlite.SQLiteOpenHelper;
 public class DbHelper extends SQLiteOpenHelper {
 
     private static final String DB_NAME = "zspace_car_player.db";
-    private static final int DB_VERSION = 6;
+    private static final int DB_VERSION = 7;
 
     public DbHelper(Context context) {
         super(context, DB_NAME, null, DB_VERSION);
@@ -26,6 +26,7 @@ public class DbHelper extends SQLiteOpenHelper {
                 + "duration_ms INTEGER, "
                 + "stream_url TEXT, "
                 + "high_quality_item_id TEXT, "
+                + "smooth_item_id TEXT, "
                 + "is_favorite INTEGER DEFAULT 0, "
                 + "play_count INTEGER DEFAULT 0, "
                 + "pinyin TEXT)");
@@ -76,6 +77,13 @@ public class DbHelper extends SQLiteOpenHelper {
         if (oldVersion < 6) {
             try {
                 db.execSQL("ALTER TABLE songs ADD COLUMN high_quality_item_id TEXT");
+            } catch (Exception ignored) {}
+        }
+        if (oldVersion < 7) {
+            // v7：流畅档改播 NAS 预转的 128kbps AAC 副本（原来走服务端实时转码，那条流是
+            // chunked、不认 Range、无总长）。只加可空字段，收藏 / 播放次数 / 断点进度全部保留。
+            try {
+                db.execSQL("ALTER TABLE songs ADD COLUMN smooth_item_id TEXT");
             } catch (Exception ignored) {}
         }
     }

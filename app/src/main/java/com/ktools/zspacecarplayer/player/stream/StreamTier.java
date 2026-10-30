@@ -33,7 +33,9 @@ public final class StreamTier {
     private StreamTier() {
     }
 
-    /** 用户可见的档位名（设置页那颗 pill）。 */
+    /**
+     * 用户可见的档位名（设置页那颗 pill）。
+     */
     public static String label(int tier) {
         switch (clamp(tier)) {
             case HIGH: return "高品";
@@ -42,11 +44,16 @@ public final class StreamTier {
         }
     }
 
-    /** 档位说明（设置页副标题），数字按本库和样曲实测。 */
+    /**
+     * 档位说明（设置页副标题）。数字一律按本库与样曲实测，不按请求参数写。
+     *
+     * <p>流畅档 2026-10-30 起播 NAS 预转的 128kbps AAC 副本：样曲实测
+     * 20,177,208B FLAC → 3,816,637B，129.4kbps ≈ 16.2KB/s，写「约需 20KB/s」留了余量。
+     */
     public static String describe(int tier) {
         switch (clamp(tier)) {
             case HIGH: return "AAC-LC 512kbps，约需 65KB/s";
-            case SMOOTH: return "服务端转码 256kbps，约需 32KB/s";
+            case SMOOTH: return "AAC-LC 128kbps，约需 20KB/s";
             default: return "原始文件直传，本库实测需 100~151KB/s";
         }
     }

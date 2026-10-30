@@ -9,7 +9,7 @@ import org.junit.Test;
 /**
  * 档位这一层的价值全在"没有自动"和"数字是真的"这两件事上，所以两条都钉死：
  * 前者防有人日后把"根据网络自动切档"塞回来（车主 2026-10-08 明确否决），
- * 后者防文案照抄请求参数上的 128——实测那台 Jellyfin 忽略码率参数，固定给 256kbps。
+ * 后者防文案照抄请求参数而不是照抄实测。
  */
 public class StreamTierTest {
 
@@ -25,10 +25,22 @@ public class StreamTierTest {
         assertEquals(StreamTier.LOSSLESS, StreamTier.clamp(-3));
     }
 
+    /**
+     * 文案必须写实测值，不许写请求参数上的数。
+     *
+     * <p>流畅档 2026-10-30 起改播 NAS 预转的 128kbps AAC 副本。旧形态下"128"是假广告
+     * （服务端忽略 maxStreamingBitrate、固定出 256kbps），所以旧断言明令禁止写 128；
+     * 现在 128 是样曲实测真值——20,177,208B FLAC → 3,816,637B，129.4kbps ≈ 16.2KB/s，
+     * 写 20KB/s 留了余量。
+     */
     @Test
     public void labelsDescribeMeasuredBitratesAndNeverClaimAutomaticSwitching() {
-        assertFalse(StreamTier.describe(StreamTier.SMOOTH).contains("128"));
-        assertTrue("流畅必须写实测的 256kbps", StreamTier.describe(StreamTier.SMOOTH).contains("256"));
+        assertTrue("流畅档现在真的是 128kbps 副本，必须如实写 128",
+                StreamTier.describe(StreamTier.SMOOTH).contains("128kbps"));
+        assertFalse("流畅档已不是服务端 256k 转码，不许再写 256",
+                StreamTier.describe(StreamTier.SMOOTH).contains("256"));
+        assertTrue("流畅档带宽预估按 128kbps 实测（约 16.2KB/s）留余量",
+                StreamTier.describe(StreamTier.SMOOTH).contains("20KB/s"));
         assertTrue("高品档必须标出 AAC 目标码率", StreamTier.describe(StreamTier.HIGH).contains("512kbps"));
         assertTrue("高品档预估带宽按 512kbps 目标计算", StreamTier.describe(StreamTier.HIGH).contains("65KB/s"));
         assertTrue(StreamTier.describe(StreamTier.LOSSLESS).contains("100~151"));

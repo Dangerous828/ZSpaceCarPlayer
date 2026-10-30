@@ -63,9 +63,18 @@ public class JellyfinApiClient {
     private static final String CLIENT_NAME = "ZSpaceCarPlayer";
     private static final String DEVICE_NAME = "Geely-iMX6-Car";
     private static final String DEVICE_ID = "CAR-IMX6-001";
-    private static final String CLIENT_VERSION = "3.2.24";
+    private static final String CLIENT_VERSION = "3.2.25";
     /** NAS 预转 AAC 库，和只读原音乐库位于不同根路径，防止用户曲库出现副本。 */
     private static final String HIGH_QUALITY_ROOT = "/config/car-hq/";
+    /**
+     * NAS 预转 128kbps 流畅档副本库 (2026-10-30)。与 {@link #HIGH_QUALITY_ROOT} 同理独立成库：
+     * 客户端按相对路径映射回原曲，主歌单过滤掉这个根下的条目，用户不会看到重复曲目。
+     *
+     * <p>与 {@link #HIGH_QUALITY_ROOT} 的差别在挂载方式：高品库把文件放在 Jellyfin config 卷内
+     * （{@code /config/car-hq}），流畅库则单独 bind 到 {@code /media/car-smooth}（只读），
+     * 与 {@link #MUSIC_ROOT} 同一风格——副本由宿主机 {@code public/car-smooth} 直接映射进来。
+     */
+    private static final String SMOOTH_ROOT = "/media/car-smooth/";
     private static final String MUSIC_ROOT = "/media/music/";
 
     /** 鉴权持久化统一走这里, Service 后台静默登录与 Activity 必须读写同一份凭据 */
@@ -699,20 +708,36 @@ public class JellyfinApiClient {
     }
 
     /**
-     * 链路撑不住无损时的**流畅档**：让服务端按 128kbps 出 MP3（8600 的 MediaCodec 原生支持），
-     * 约 16 KB/s，远低于实测最差链路（2026-10-06 真车 67 KB/s）。
+     * 链路撑不住时的**流畅档**：播 NAS 预转的 128kbps AAC 副本（{@code static=true}）。
      *
-     * <p>这不是"换个编码再无损"：它是**有损**降级，只在 {@code StreamRateGovernor} 判定链路持续
-     * 追不上无损码率时才用。DSP 不受影响——降级后走系统 MediaCodec 分支，而
-     * {@code DspAudioTrackPlayer} 在该分支里同样调 {@code NativeDsp.processBytes}，EQ/Bass/声场/混响保留。
+     * <p>2026-10-30 真车复盘换掉了原来的服务端实时转码（{@code stream.mp3?static=false}）：
+     * 那条响应实测是 {@code Transfer-Encoding: chunked} + {@code Accept-Ranges: none} + 无
+     * Content-Length，于是磁盘缓存空转、断流不能续传（面包屑反复
+     * {@code starve ignored: source not resumable}）、首字节 1.6~4.7 秒，而且服务端忽略
+     * {@code maxStreamingBitrate}、固定出 256kbps，白付一倍流量。
+     *
+     * <p>换成预转副本后：有 Content-Length、认 Range（206 Partial Content）、可续传、可缓存，
+     * 字节率也真降到 128kbps（样曲实测 20.2MB FLAC → 3.6MB，129.4kbps）。
+     *
+     * <p>这不是"换个编码再无损"：它是有损降级。DSP 不受影响——这条流走系统 MediaCodec 分支，
+     * 而 {@code DspAudioTrackPlayer} 在该分支里同样调 {@code NativeDsp.processBytes}，
+     * EQ/Bass/声场/混响保留。
      */
+    public String getSmoothStreamUrl(String itemId) {
+        if (itemId == null || itemId.isEmpty()) return "";
+        if (accessToken == null || accessToken.isEmpty()) return "";
+        return serverUrl + "/Audio/" + itemId + "/stream.m4a?api_key=" + accessToken + "&static=true";
+    }
+
     /**
-     * 流畅档请求的目标码率（bps）。<b>这台服务端并不执行它</b>——2026-10-08 拿同一首歌
-     * （181.812s）实测：128000 / 320000 / {@code audioBitRate} / 大写 {@code MaxStreamingBitrate}
-     * / 加 {@code enableTranscoding=true} / 加 audioCodec+audioBitRate+audioSampleRate，
-     * 七种请求返回字节数完全相同 = <b>256.1kbps（31.3KB/s）</b>，即 Jellyfin 的 mp3 转码固定
-     * 256k、忽略这些参数。保留参数只有两个理由：① 万一服务端配置改了会自动生效；② 它是这条
-     * URL 的稳定标识。<b>任何用户可见文案都必须写实测的 256kbps，不许写 128。</b>
+     * 流畅档的服务端实时转码兜底 URL。
+     *
+     * <p>只在「预转副本缺失」时使用（副本库还没建好、Jellyfin 还没扫完、或某首确实没转成）。
+     * 这条路上 {@code maxStreamingBitrate} 是<b>无效参数</b>——2026-10-08 实测 128000 / 320000 /
+     * {@code audioBitRate} / 大写 {@code MaxStreamingBitrate} / {@code enableTranscoding=true}
+     * 等七种请求返回字节数完全相同 = 256.1kbps，即这台 Jellyfin 的 mp3 转码固定 256k。
+     * 保留参数只为两个理由：① 万一服务端配置改了会自动生效；② 它是这条 URL 的稳定标识。
+     * <b>任何用户可见文案都必须写实测值，不许照抄 128。</b>
      */
     public static final long DEGRADED_TARGET_BITRATE = 128_000L;
 
@@ -730,14 +755,29 @@ public class JellyfinApiClient {
     }
 
     /**
-     * 按车主手选的档位取 URL。高品档直接静态播放预转 AAC；副本尚未索引时安全回退到流畅档。
+     * 按车主手选的档位取 URL。
+     *
+     * <p>三档的取流形态：
+     * <ul>
+     *   <li>无损：原件直传（FLAC/WAV 走 {@code static=true}，有总长、认 Range）；</li>
+     *   <li>高品：NAS 预转 AAC-LC 512k 副本（{@code static=true}）；</li>
+     *   <li>流畅：NAS 预转 AAC-LC 128k 副本（{@code static=true}）。</li>
+     * </ul>
+     *
+     * <p>副本尚未索引（库没建好 / 还没扫完 / 这首没转成）时按档位就近回退，绝不误拉大码率原件：
+     * 流畅档退回服务端实时转码（仍然能播，只是退回 chunked 那套老形态），
+     * 高品档退回流畅档。
      */
     public String getStreamUrlForTier(String itemId, String cachedStreamUrl, int tier) {
-        return getStreamUrlForTier(itemId, cachedStreamUrl, tier, "");
+        return getStreamUrlForTier(itemId, cachedStreamUrl, tier, "", "");
     }
 
+    /**
+     * @param highQualityItemId 高品档副本条目 Id（512k AAC）
+     * @param smoothItemId      流畅档副本条目 Id（128k AAC）
+     */
     public String getStreamUrlForTier(String itemId, String cachedStreamUrl, int tier,
-                                      String highQualityItemId) {
+                                      String highQualityItemId, String smoothItemId) {
         if (tier == com.ktools.zspacecarplayer.player.stream.StreamTier.HIGH) {
             if (highQualityItemId != null && !highQualityItemId.isEmpty()) {
                 if (highQualityItemId.equals(itemId)) {
@@ -746,11 +786,22 @@ public class JellyfinApiClient {
                 String highQuality = getHighQualityStreamUrl(highQualityItemId);
                 if (highQuality != null && highQuality.length() > 0) return highQuality;
             }
-            // 转换/扫描未完成或当前未命中副本时，不冒险拉大码率原件。
-            String fallback = getDegradedStreamUrl(itemId);
-            if (fallback != null && fallback.length() > 0) return fallback;
+            // 高品副本未命中：退回流畅档（而不是拉无损原件，那正是这一档要避开的）
+            return getStreamUrlForTier(itemId, cachedStreamUrl,
+                    com.ktools.zspacecarplayer.player.stream.StreamTier.SMOOTH, "", smoothItemId);
         }
         if (tier == com.ktools.zspacecarplayer.player.stream.StreamTier.SMOOTH) {
+            // 优先预转副本：有 Content-Length、认 Range、可续传可缓存（见 getSmoothStreamUrl）
+            if (smoothItemId != null && !smoothItemId.isEmpty()) {
+                if (smoothItemId.equals(itemId)) {
+                    // 原曲本身就是有损压缩格式（mp3/m4a），它自己就是最好的"流畅档"来源，
+                    // 再转一次只会多一代损失。实测 static=true 的原件有总长且认 Range。
+                    return getStreamUrlForSong(itemId, cachedStreamUrl);
+                }
+                String smooth = getSmoothStreamUrl(smoothItemId);
+                if (smooth != null && smooth.length() > 0) return smooth;
+            }
+            // 副本缺失：退回服务端实时转码。能播，但退回 chunked 老形态（无总长、不认 Range）
             String degraded = getDegradedStreamUrl(itemId);
             if (degraded != null && degraded.length() > 0) {
                 return degraded;
@@ -807,6 +858,7 @@ public class JellyfinApiClient {
                 final Map<String, SongItem> uniqueSongs = new LinkedHashMap<String, SongItem>();
                 final Map<String, SongItem> originalSongsByKey = new HashMap<String, SongItem>();
                 final Map<String, String> highQualityIdsByKey = new HashMap<String, String>();
+                final Map<String, String> smoothIdsByKey = new HashMap<String, String>();
                 int page = 0;
                 try {
                     int start = 0;
@@ -872,6 +924,14 @@ public class JellyfinApiClient {
                                         }
                                         continue;
                                     }
+                                    // 流畅档副本库同理：只登记配对键，绝不进主歌单
+                                    String smoothKey = audioPairKey(itemPath, SMOOTH_ROOT);
+                                    if (smoothKey != null) {
+                                        if (itemObj.has("Id") && !itemObj.get("Id").isJsonNull()) {
+                                            smoothIdsByKey.put(smoothKey, itemObj.get("Id").getAsString());
+                                        }
+                                        continue;
+                                    }
 
                                     SongItem song = parseSongItem(itemObj);
                                     if (song != null) {
@@ -880,8 +940,13 @@ public class JellyfinApiClient {
                                         if (sourceKey != null) {
                                             originalSongsByKey.put(sourceKey, song);
                                             if (!isLosslessAudioPath(itemPath)) {
-                                                // 已经是有损/压缩格式的原曲直接作为高品档来源，无需重复转码。
+                                                // 已经是有损/压缩格式的原曲直接作为高品档与流畅档来源，
+                                                // 无需重复转码：再转一次只是多一代损失。
+                                                // 2026-10-30 实测 static=true 的 mp3 原件有 Content-Length
+                                                // 且 Accept-Ranges: bytes，续传与缓存都正常；本库 mp3 中位
+                                                // 256kbps，转成 128k 纯属降音质。
                                                 song.setHighQualityItemId(song.getId());
+                                                song.setSmoothItemId(song.getId());
                                             }
                                         }
                                     }
@@ -906,8 +971,22 @@ public class JellyfinApiClient {
                             mappedHighQuality++;
                         }
                     }
+                    int mappedSmooth = 0;
+                    for (Map.Entry<String, String> entry : smoothIdsByKey.entrySet()) {
+                        SongItem original = originalSongsByKey.get(entry.getKey());
+                        if (original == null) {
+                            continue;
+                        }
+                        if (!shouldAdoptSmoothCopy(original)) {
+                            continue;
+                        }
+                        original.setSmoothItemId(entry.getValue());
+                        mappedSmooth++;
+                    }
                     Log.i(TAG, "fetchMusicItems HQ mapping: copies=" + highQualityIdsByKey.size()
                             + " matched=" + mappedHighQuality);
+                    Log.i(TAG, "fetchMusicItems smooth mapping: copies=" + smoothIdsByKey.size()
+                            + " matched=" + mappedSmooth);
                     final List<SongItem> songList = new ArrayList<SongItem>(uniqueSongs.values());
                     Log.i(TAG, "fetchMusicItems done: songs=" + songList.size()
                             + " pages=" + page + " interactive=" + interactive);
@@ -997,6 +1076,25 @@ public class JellyfinApiClient {
         if (path == null) return false;
         String lower = path.toLowerCase(Locale.US);
         return lower.endsWith(".flac") || lower.endsWith(".wav");
+    }
+
+    /**
+     * 这首原曲该不该采纳 128kbps 流畅副本。
+     *
+     * <p>有损原曲（mp3/m4a/ape）在扫描时已把自己登记为流畅档来源
+     * （{@code smoothItemId == id}）。本库 mp3 中位码率 256kbps（157/191 首），
+     * 实测 {@code static=true} 的原件有 Content-Length 且 {@code Accept-Ranges: bytes}，
+     * 续传与缓存都正常——换成 128k 副本只会白降一代音质，没有任何带宽之外的收益。
+     * 所以副本只补给无损原曲（FLAC/WAV，那份原件动辄 20~44MB、100~151KB/s）。
+     *
+     * <p>抽成纯函数是为了单测能直接钉住这个决策，而不必跑网络拉整库。
+     */
+    static boolean shouldAdoptSmoothCopy(SongItem song) {
+        if (song == null || song.getId() == null || song.getId().isEmpty()) {
+            return false;
+        }
+        // 已经自引用（有损原曲把自己当来源）：保留自身，不被副本覆盖
+        return !song.getSmoothItemId().equals(song.getId());
     }
 
     /** 包内可见: 传输方式裁定是否正确落到 SongItem 上, 由单测端到端钉住 (见 StreamTransportWiringTest) */

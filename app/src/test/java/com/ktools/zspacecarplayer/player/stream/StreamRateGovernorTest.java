@@ -182,11 +182,10 @@ public class StreamRateGovernorTest {
         // 判据既然跟着每首的所需速率走，就必须留正的上浮，否则"判为够播"照样会抽干
         Assert.assertTrue("认定缺口必须留正的上浮，否则「判为够播」照样会抽干",
                 StreamRateGovernor.DEFICIT_MARGIN_PERCENT > 0);
-        // 流畅档必须明显比无损省：但**按服务端实测的数**算，不按请求参数算。
-        // 2026-10-08 同一首歌实测：maxStreamingBitrate/audioBitRate 七种写法都返回同样的
-        // 5,819,950B = 256.1kbps = 31.3KB/s（服务端固定 256k，忽略参数），
-        // 而本库无损原件实测需 100~151KB/s——省约 3 倍，这才是不许写"128k"进文案的原因。
+        // 流畅档必须明显比无损省，且数字按实测算、不按请求参数算。
+        // 2026-10-30 起流畅档播 NAS 预转的 128kbps AAC 副本：样曲实测 20,177,208B FLAC →
+        // 3,816,637B（129.4kbps ≈ 16.2KB/s），而本库无损原件实测需 100~151KB/s——省约 6~9 倍。
         Assert.assertEquals("档位标签不许谎报码率",
-                "服务端转码 256kbps，约需 32KB/s", StreamTier.describe(StreamTier.SMOOTH));
+                "AAC-LC 128kbps，约需 20KB/s", StreamTier.describe(StreamTier.SMOOTH));
     }
 }

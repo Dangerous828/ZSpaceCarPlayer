@@ -97,6 +97,7 @@ public class SongDao {
                         cv.put("duration_ms", song.getDurationMs());
                         cv.put("stream_url", song.getStreamUrl());
                         cv.put("high_quality_item_id", song.getHighQualityItemId());
+                        cv.put("smooth_item_id", song.getSmoothItemId());
                         cv.put("is_favorite", song.isFavorite() ? 1 : 0);
 
                         Integer existingPlayCount = playCountMap.get(song.getId());
@@ -324,6 +325,10 @@ public class SongDao {
         int highQualityIdx = cursor.getColumnIndex("high_quality_item_id");
         if (highQualityIdx != -1 && !cursor.isNull(highQualityIdx)) {
             song.setHighQualityItemId(cursor.getString(highQualityIdx));
+        }
+        int smoothIdx = cursor.getColumnIndex("smooth_item_id");
+        if (smoothIdx != -1 && !cursor.isNull(smoothIdx)) {
+            song.setSmoothItemId(cursor.getString(smoothIdx));
         }
         song.setPlayCount(cursor.getInt(cursor.getColumnIndexOrThrow("play_count")));
         return song;
