@@ -854,23 +854,25 @@ public class AudioPlayerService extends Service {
             }
         }
         long requiredBytesPerSec = BufferingPolicy.requiredBytesPerSec(contentLength, totalMs);
-        if (requiredBytesPerSec > 0L) {
-            // 只在无损档上采得到"本曲不抽干所需速率"，它同时是回无损时唯一可用的分母
+        if (BufferingPolicy.shouldRememberLosslessRate(
+                getStreamTier(), url, requiredBytesPerSec)) {
             lastLosslessRequiredBytesPerSec = requiredBytesPerSec;
         }
+        long governanceRequiredBytesPerSec = BufferingPolicy.governanceRequiredBytes(
+                getStreamTier(), url, requiredBytesPerSec, lastLosslessRequiredBytesPerSec);
         if (deliveredBytes >= 0L) {
             boolean measurable = BufferingPolicy.bandwidthSampleIsMeasurable(
                     percent, contentLength, totalMs, proxy.sourceRingHasRoom(url));
-            if (!measurable && isOnSmoothTier() && BufferingPolicy.smoothTierSampleIsMeasurable(
-                    lastLosslessRequiredBytesPerSec, proxy.sourceRingHasRoom(url))) {
-                // 流畅档 chunked 没有总长 ⇒ 上面那道门永远过不去。若就此 rebase，档位会被永久
-                // 钉在 128k（回家也不会回升）。链路速率本身与总长无关，所以拿降档前实测到的
-                // 所需速率当分母，继续判"有没有富余到够播无损"。
+            if (!measurable && isOnSmoothTier() && BufferingPolicy.isTranscodeStream(url)
+                    && BufferingPolicy.smoothTierSampleIsMeasurable(
+                            governanceRequiredBytesPerSec, proxy.sourceRingHasRoom(url))) {
+                // 只有 chunked 实时转码才需要借无损基线测链路；静态 AAC 副本有总长，
+                // 等自身元数据就绪后再采样，不能拿上一曲 512k 高品码率冒充 128k 流畅档。
                 rateGovernor.onProgress(SystemClock.elapsedRealtime(), deliveredBytes,
-                        lastLosslessRequiredBytesPerSec);
+                        governanceRequiredBytesPerSec);
             } else if (measurable) {
                 rateGovernor.onProgress(SystemClock.elapsedRealtime(), deliveredBytes,
-                        requiredBytesPerSec);
+                        governanceRequiredBytesPerSec);
             } else {
                 rateGovernor.rebaseWindow();
             }
@@ -977,14 +979,16 @@ public class AudioPlayerService extends Service {
                 Integer.MAX_VALUE), bufferedBytes, requiredRate);
 
         // 让位当前曲：饥饿 / 断流 / 正在 prefill 时，作废在跑的预取（恢复健康后可重试）
-        if ((starving || prefillInProgress) && prefetchedNextSongId != null) {
-            abortPrefetchById(prefetchedNextSongId);
+        if ((starving || prefillInProgress) && (prefetchedNextSongId != null
+                || prefetchedNextUrl != null)) {
+            String yieldedUrl = prefetchedNextUrl;
+            long[] pfCost = HttpProxyServer.getInstance().getUpstreamCost(yieldedUrl);
+            abortPrefetchByUrl(yieldedUrl);
             prefetchedNextUrl = null;
             lastPrefetchYieldAtMs = SystemClock.elapsedRealtime();
             prefetchYieldStreak++;
             Log.w(TAG, "prefetch yielded to current song (starving=" + starving
                     + " prefill=" + prefillInProgress + " streak=" + prefetchYieldStreak + ")");
-            long[] pfCost = HttpProxyServer.getInstance().getUpstreamCost(prefetchedNextUrl);
             CrashMonitor.breadcrumb("buffer", "prefetch yielded starving=" + starving
                     + " prefill=" + prefillInProgress + " song=" + current.getName()
                     + " streak=" + prefetchYieldStreak
@@ -1008,13 +1012,18 @@ public class AudioPlayerService extends Service {
         int nextIndex = (currentIndex + 1) % playlist.size();
         SongItem next = playlist.get(nextIndex);
         if (next == null || next.getId() == null) return;
-        boolean already = next.getId().equals(prefetchedNextSongId);
+        String nextUrl = resolvePlayUrl(JellyfinApiClient.getInstance(), next, false);
+        if (nextUrl == null || nextUrl.length() == 0) return;
+        boolean already = BufferingPolicy.isSamePrefetch(
+                prefetchedNextSongId, prefetchedNextUrl, next.getId(), nextUrl);
         if (!BufferingPolicy.shouldPrefetchNext(leadSeconds, remainingSeconds,
                 starving, prefillInProgress, already)) {
             return;
         }
-        String nextUrl = resolvePlayUrl(JellyfinApiClient.getInstance(), next);
-        if (nextUrl == null || nextUrl.length() == 0) return;
+        if (already) {
+            return; // token / 档位没变：复用建源时保存的同一 URL
+        }
+        abortPrefetchByUrl(prefetchedNextUrl);
         proxy.prefetch(nextUrl);
         prefetchedNextSongId = next.getId();
         prefetchedNextUrl = nextUrl;
@@ -1031,14 +1040,20 @@ public class AudioPlayerService extends Service {
     /** 切歌 / 换列表 / 手动跳歌：作废与新一首无关的旧预取源，避免留着占内存 / 带宽。 */
     private void invalidateStalePrefetch(SongItem newSong) {
         String pfId = prefetchedNextSongId;
+        String pfUrl = prefetchedNextUrl;
         prefetchedNextSongId = null;
         prefetchedNextUrl = null;
         prefetchYieldStreak = 0; // 换歌了：上一首的「链路养不起两首」结论不延续到这一首
-        if (pfId == null) return;
-        if (newSong != null && pfId.equals(newSong.getId())) {
-            return; // 预取的正是这首：保留，obtainSource 会命中复用，无缝起播
+        if (pfId == null && pfUrl == null) return;
+        String newUrl = newSong != null
+                ? resolvePlayUrl(JellyfinApiClient.getInstance(), newSong, false) : null;
+        if (newSong != null && BufferingPolicy.isSamePrefetch(
+                pfId, pfUrl, newSong.getId(), newUrl)) {
+            prefetchedNextSongId = pfId; // 同曲同 URL：保留预取，obtainSource 命中复用
+            prefetchedNextUrl = pfUrl;
+            return;
         }
-        abortPrefetchById(pfId);
+        abortPrefetchByUrl(pfUrl); // 同曲但 token / 档位变了也必须作废旧 URL 源
     }
 
     /**
@@ -1052,11 +1067,9 @@ public class AudioPlayerService extends Service {
         return BufferingPolicy.prefetchYieldCooldownMs(prefetchYieldStreak);
     }
 
-    private void abortPrefetchById(String songId) {
-        if (songId == null) return;
-        String pfUrl = streamUrlForSongId(songId);
-        if (pfUrl != null && pfUrl.length() > 0) {
-            HttpProxyServer.getInstance().abortPrefetch(pfUrl);
+    private void abortPrefetchByUrl(String prefetchedUrl) {
+        if (prefetchedUrl != null && prefetchedUrl.length() > 0) {
+            HttpProxyServer.getInstance().abortPrefetch(prefetchedUrl);
         }
     }
 
@@ -1171,39 +1184,25 @@ public class AudioPlayerService extends Service {
      * 作废会打空、那次预取白做（由 {@code MAX_SOURCES} 淘汰兜住），不会播错内容。
      */
     private String resolvePlayUrl(JellyfinApiClient client, SongItem song) {
+        return resolvePlayUrl(client, song, true);
+    }
+
+    /** 预取/失效核对只需要 URL，不能每 tick 都写一条起播面包屑。 */
+    private String resolvePlayUrl(JellyfinApiClient client, SongItem song, boolean logStart) {
         String itemId = song != null ? song.getId() : "";
         if (itemId == null || itemId.isEmpty()) return "";
         int tier = getStreamTier();
         String url = client.getStreamUrlForTier(itemId, song.getStreamUrl(), tier,
                 song.getHighQualityItemId(), song.getSmoothItemId());
-        if (tier == StreamTier.HIGH) {
+        if (logStart && tier == StreamTier.HIGH) {
             CrashMonitor.breadcrumb("play", "start on high tier id=" + itemId
                     + " mapped=" + !song.getHighQualityItemId().isEmpty());
-        } else if (tier == StreamTier.SMOOTH) {
+        } else if (logStart && tier == StreamTier.SMOOTH) {
             CrashMonitor.breadcrumb("play", "start on smooth tier (user picked) id=" + itemId
                     + " mapped=" + !song.getSmoothItemId().isEmpty()
                     + " est=" + rateGovernor.getLastWindowBytesPerSec() + "B/s");
         }
         return url;
-    }
-
-    /**
-     * 只有 songId 时复原该曲的传输方式。
-     *
-     * 预取源是按 URL 登记与命中的，作废时必须用与预取时完全一致的 URL（含下混与否），
-     * 否则作废打空、旧的 8MB 预取缓冲白占着内存与带宽。
-     */
-    private String streamUrlForSongId(String songId) {
-        JellyfinApiClient client = JellyfinApiClient.getInstance();
-        if (playlist != null) {
-            for (int i = 0; i < playlist.size(); i++) {
-                SongItem s = playlist.get(i);
-                if (s != null && songId.equals(s.getId())) {
-                    return resolvePlayUrl(client, s);
-                }
-            }
-        }
-        return client.getStreamUrlForTier(songId, null, getStreamTier(), "", "");
     }
 
     private void startForegroundServiceNotification(String title, String content) {

@@ -223,6 +223,13 @@ public class DspAudioTrackPlayer implements IAudioPlayer {
      * 探测数据源头部：如果是 FLAC / WAV，直接走 C++ 原生无损软解。
      */
     private boolean tryPrepareNativeLossless() throws IOException {
+        String realUrl = dataSourcePath.startsWith("http://") || dataSourcePath.startsWith("https://")
+                ? HttpProxyServer.extractRemoteUrl(dataSourcePath) : dataSourcePath;
+        if (BufferingPolicy.isKnownSystemCodecStream(realUrl)) {
+            Log.i(TAG, "tryPrepareNativeLossless: skipped known system codec");
+            CrashMonitor.breadcrumb("v3", "tryPrepareNativeLossless: skipped known system codec");
+            return false;
+        }
         Log.i(TAG, "tryPrepareNativeLossless: available=" + NativeLosslessDecoder.isAvailable()
                 + " path=" + dataSourcePath);
         if (!NativeLosslessDecoder.isAvailable()) {
@@ -235,7 +242,6 @@ public class DspAudioTrackPlayer implements IAudioPlayer {
         String openProbeUrl = null;
         try {
             if (dataSourcePath.startsWith("http://") || dataSourcePath.startsWith("https://")) {
-                String realUrl = HttpProxyServer.extractRemoteUrl(dataSourcePath);
                 openProbeUrl = realUrl;
                 Log.i(TAG, "tryPrepareNativeLossless: realUrl=" + realUrl);
                 BufferedHttpSource source = HttpProxyServer.getInstance().acquireSource(realUrl, 0);

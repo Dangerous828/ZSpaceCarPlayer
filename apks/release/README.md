@@ -665,3 +665,18 @@ Debug 签名与车机现用 OTA 包一致。`clean :app:testDebugUnitTest :app:a
 发布与验收：发布前将线上 `latest.json` 备份为 `latest.json.bak-20261031-vc35`，再原子切换
 versionCode 36 清单。按清单 `apkUrl` 实下载 HTTP 200，3,158,014 B；本地归档、NAS 静态根、
 公网下载和清单 SHA-256 四方一致：`787ca253885a19f1c4c6d3be85903101f34e13f7789bd0d7573c570911f893d2`。
+
+## vc37 = 3.2.26 — 已发布（2026-11-27）
+
+包：`ZSpaceCarPlayer-3.2.26-code37-debug.apk`，3,158,761 B，
+`sha256=77df2001361f6148e7615862507dc4c18c6b428f3471600fe71c322354e47a6a`。
+`aapt2` 核验 `versionCode=37`、`versionName=3.2.26`、`minSdk=18`、`targetSdk=28`；
+zipalign 通过，Debug 签名 SHA-256 `ad0e44804142148625ce90427ce3832747c29b795640cfb451745b44540af7eb`
+与 vc36 一致。`clean :app:testDebugUnitTest :app:assembleDebug`：492 项测试 0 失败。
+
+本版修复真车流畅档仍长时间不起播：预转 AAC 与实时转码 MP3 不再先等 16 字节无损嗅探，
+直接交给系统 MediaCodec；FLAC/WAV 与 static 原件保留原生嗅探。流畅档速率统计不再借用
+上一曲 512kbps 高品基线；预取按 songId + 完整 URL 失效，切档/token 轮换不会留下旧预取抢带宽。
+
+同期将 Cloudflare Tunnel 从 2026.8.2 升级到 2026.11.2，4 条连接正常，公网音频 Range 请求
+连续 12 次返回 206。发布前线上清单备份为 `latest.json.bak-20261127-vc36`。

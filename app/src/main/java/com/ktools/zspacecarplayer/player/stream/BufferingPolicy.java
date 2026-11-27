@@ -300,6 +300,21 @@ public final class BufferingPolicy {
         return isTranscodeStream(url) ? SMOOTH_TIER_RING_BYTES : losslessCapacityBytes;
     }
 
+    /**
+     * 已明确由系统解码器处理的 URL：原生无损嗅探可以直接跳过。
+     *
+     * <p>M4A 是预转 AAC 副本的稳定契约，MP3 仅在 {@code static=false} 的服务端实时转码
+     * 路径上跳过；{@code static=true} 的 MP3 可能实为无损原件，FLAC/WAV 也一律保留嗅探。
+     */
+    public static boolean isKnownSystemCodecStream(String url) {
+        if (url == null) {
+            return false;
+        }
+        String lower = url.toLowerCase(java.util.Locale.US);
+        return lower.contains("/stream.m4a")
+                || (lower.contains("/stream.mp3") && isTranscodeStream(lower));
+    }
+
     /** 数据源上限（当前曲 + 预取 + slack）。 */
     public static int maxSources() {
         return MAX_SOURCES;
@@ -452,6 +467,33 @@ public final class BufferingPolicy {
             return -1L;
         }
         return contentLength * 1000L / durationMs;
+    }
+
+    /** 只有无损档的未知原件才更新回无损基线；高品/流畅 AAC 不得覆盖它。 */
+    public static boolean shouldRememberLosslessRate(int tier, String url,
+                                                      long currentRequiredBytesPerSec) {
+        return tier == StreamTier.LOSSLESS && !isKnownSystemCodecStream(url)
+                && currentRequiredBytesPerSec > 0L;
+    }
+
+    /**
+     * 当前链路上报用的所需速率。静态 AAC 只认自身总长/时长；只有 chunked 实时转码
+     * 才在自身总长未知时借无损基线测链路，且不得把基线写成当前曲需求。
+     */
+    public static long governanceRequiredBytes(int tier, String url, long currentRequiredBytesPerSec,
+                                                long rememberedLosslessBytesPerSec) {
+        if (currentRequiredBytesPerSec > 0L) {
+            return currentRequiredBytesPerSec;
+        }
+        return tier == StreamTier.SMOOTH && isTranscodeStream(url)
+                ? rememberedLosslessBytesPerSec : -1L;
+    }
+
+    /** 预取身份必须同时是同一首歌和同一个完整 URL（token/档位变化也算变化）。 */
+    public static boolean isSamePrefetch(String oldSongId, String oldUrl,
+                                          String newSongId, String newUrl) {
+        return oldSongId != null && oldUrl != null
+                && oldSongId.equals(newSongId) && oldUrl.equals(newUrl);
     }
 
     /**
