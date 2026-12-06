@@ -101,6 +101,12 @@ public class AudioPlayerService extends Service {
     private SystemMuteMonitor muteMonitor;
     /** 本次暂停是否由"系统静音"触发; 用户解除静音时据此自动恢复播放。 */
     private boolean pausedByMute = false;
+    /**
+     * 暂停/永久失焦让出通道后 player 已 stop (或正在 prepare), 恢复必须重建渲染路径。
+     * 吉利 8600 Neusoft HAL 在 AudioTrack 仍 attached 时阻断 BTAUDIO 路由 ——
+     * 主动暂停与 AUDIOFOCUS_LOSS 同源, 都要立这个标记。
+     */
+    private boolean pausedChannelReleased = false;
     private long lastCountedGeneration = -1L;
 
     /** 有效播放判定阈值: 累计实际出声达到该时长才算一次「播放最多」计数 (2026-09-10) */
@@ -733,8 +739,12 @@ public class AudioPlayerService extends Service {
                     }
                 } else {
                     stallTicks = 0;
-                    lastTickPositionMs = -1;
-                    lastTickTrackId = null;
+                    // 暂停让出通道后 tick 不再出声, 但断点必须留住:
+                    // 否则用户暂停几秒再点播会拿不到位置从 0 秒开始。
+                    lastTickPositionMs = PlaybackStateMachine.breakpointPositionAfterTick(
+                            pausedChannelReleased, lastTickPositionMs);
+                    lastTickTrackId = PlaybackStateMachine.breakpointTrackIdAfterTick(
+                            pausedChannelReleased, lastTickTrackId);
                     // 离开出声态就重建成败基准：暂停/起播前的位置不该被下一个新曲继承，
                     // 否则新曲第一 tick 一定"位置没变"，被误判成声音冻住
                     lastHeardPositionMs = -1;
@@ -1346,6 +1356,8 @@ public class AudioPlayerService extends Service {
                                final PlaybackStateMachine.PlaybackOrigin origin) {
         // 任何一轮新起播都作废尚未到点的退避重放 (含退避链自己这次，标志已在 Runnable 内先行清掉)
         cancelStreamRetryBackoff();
+        // 全新起播会重新 prepare, 上一轮暂停让出通道的标记不再适用
+        pausedChannelReleased = false;
         if (song == null) {
             pendingSeekMs = -1;
             return;
@@ -1655,6 +1667,8 @@ public class AudioPlayerService extends Service {
                 && (playbackState.isPreparing() || isPlaying())) {
             return;
         }
+        // stop 过 player 后不能直接 start: 必须从断点重建渲染路径, 否则停在无声的 stopped 态。
+        if (resumeFromRebuiltChannel(origin)) return;
         if (player != null && playbackState.isPrepared()) {
             requestAudioFocus();
             resumeAfterInterruption(playbackState.getGenerationId(), origin);
@@ -1681,6 +1695,12 @@ public class AudioPlayerService extends Service {
     private void fadeOutAndPause(final long generation, final boolean notify,
                                  final PlaybackStateMachine.PauseReason reason) {
         if (player == null || !playbackState.isPrepared()) {
+            if (reason == PlaybackStateMachine.PauseReason.USER_REQUEST) {
+                // prepareAsync 期间 stop 会打断回调: 只让出焦点并立标记。
+                // handlePrepared 见 desired=PAUSE 不会起播, 下次 play 走重建。
+                playbackState.setFocusState(PlaybackStateMachine.FocusState.NONE);
+                releaseAudioChannel(false);
+            }
             if (notify && PlaybackStateMachine.shouldCompletePause(reason,
                     playbackState.getDesiredPlayback(), playbackState.getFocusState())
                     && stateChangeListener != null) {
@@ -1697,10 +1717,19 @@ public class AudioPlayerService extends Service {
                 if (!PlaybackStateMachine.shouldCompletePause(reason,
                         playbackState.getDesiredPlayback(), playbackState.getFocusState())) return;
                 try {
-                    if (player.isPlaying()) player.pause();
                     playbackState.setEngineState(generation, PlaybackStateMachine.EngineState.PAUSED);
                     // 本次连续出声结束: 恢复时允许功放再唤醒一次 (长暂停后 DSP 可能已 standby)
                     playbackState.notePlaybackInterrupted();
+                    // 主动暂停 (含静音键/睡眠定时) 必须像永久失焦一样让出音频焦点与 HAL
+                    // 通道, 否则吉利 8600 NeuSoft 判定媒体通道仍占用, 手机蓝牙全程无声。
+                    // FOCUS_LOSS 路径已在 focusChangeListener 中释放, 这里不重复。
+                    if (reason == PlaybackStateMachine.PauseReason.USER_REQUEST) {
+                        playbackState.setFocusState(PlaybackStateMachine.FocusState.NONE);
+                        releaseAudioChannel(true);
+                    } else if (player.isPlaying()) {
+                        // 瞬时失焦不 stop player, 仍要真正 pause 而非只把 gain 降到 0
+                        player.pause();
+                    }
                     if (reason == PlaybackStateMachine.PauseReason.FOCUS_LOSS) {
                         // 记录失焦暂停时刻: 语音播报等场景恢复时按暂停时长决定是否重建渲染路径
                         transientPausedAtMs = SystemClock.elapsedRealtime();
@@ -1713,6 +1742,29 @@ public class AudioPlayerService extends Service {
                 }
             }
         });
+    }
+
+    /** 让出音频焦点与 HAL 渲染通道; prepareAsync 期间不能 stop, 否则回调会被打断。 */
+    private void releaseAudioChannel(boolean stopPlayer) {
+        if (audioManager != null) {
+            try { audioManager.abandonAudioFocus(focusChangeListener); } catch (Exception ignored) {}
+        }
+        if (stopPlayer && player != null) {
+            try { player.stop(); } catch (Exception ignored) {}
+        }
+        pausedChannelReleased = true;
+    }
+
+    /** stop 过 player 后从断点重新 prepare 起播; stopped player 直接 start() 会抛 IllegalStateException。 */
+    private boolean resumeFromRebuiltChannel(PlaybackStateMachine.PlaybackOrigin origin) {
+        if (!pausedChannelReleased || player == null) return false;
+        pausedChannelReleased = false;
+        SongItem song = getCurrentSong();
+        if (song == null) return true; // 没有可播曲目, 也不能让后续路径在 stopped player 上 start
+        int resumeMs = PlaybackStateMachine.resumePositionForTrack(
+                song.getId(), lastTickTrackId, lastTickPositionMs, song.getDurationMs());
+        startPlaybackWithSeek(song, resumeMs, origin);
+        return true;
     }
 
     private boolean startPreparedPlayback(long generation,
@@ -2014,6 +2066,16 @@ public class AudioPlayerService extends Service {
         // 拖进度条会让下载头的累计偏移跳变：窗口基准必须作废重建，否则会算出假的高速率（正向 seek）
         // 或负速率（往回拖）。只作废窗口，不推翻档位结论——档位是链路属性，seek 不改链路。
         rateGovernor.rebaseWindow();
+        if (pausedChannelReleased && player != null) {
+            // 通道已让出, player 处于 stopped: seekTo 会抛 IllegalStateException。
+            // 把目标写进断点, 下次 play() 从断点重建, 不碰已 stop 的 player。
+            SongItem song = getCurrentSong();
+            if (song != null) {
+                lastTickTrackId = song.getId();
+                lastTickPositionMs = Math.max(ms, 0);
+            }
+            return;
+        }
         if (player != null && playbackState.isPrepared()) {
             final long generation = playbackState.getGenerationId();
             final long seekOperation = playbackState.beginSeekOperation();
@@ -2492,6 +2554,10 @@ public class AudioPlayerService extends Service {
             switch (focusChange) {
                 case AudioManager.AUDIOFOCUS_GAIN:
                     playbackState.setFocusState(PlaybackStateMachine.FocusState.GRANTED);
+                    if (pausedChannelReleased && playbackState.expectsPlayback()) {
+                        // 永久失焦 stop 过 player: 直接 start 会抛 IllegalStateException。
+                        if (resumeFromRebuiltChannel(playbackState.getPlaybackOrigin())) break;
+                    }
                     if (playbackState.expectsPlayback() && playbackState.isPrepared() && !isPlaying()) {
                         resumeAfterInterruption(generation, playbackState.getPlaybackOrigin());
                     } else if (PlaybackStateMachine.shouldRestoreGainOnFocusGain(
@@ -2502,15 +2568,10 @@ public class AudioPlayerService extends Service {
                 case AudioManager.AUDIOFOCUS_LOSS:
                     playbackState.setFocusState(PlaybackStateMachine.FocusState.LOST_PERMANENT);
                     fadeOutAndPause(generation, true, PlaybackStateMachine.PauseReason.FOCUS_LOSS);
-                    if (PlaybackStateMachine.shouldAbandonAudioFocusOnLoss(focusChange) && audioManager != null) {
-                        try {
-                            audioManager.abandonAudioFocus(focusChangeListener);
-                        } catch (Exception ignored) {}
-                    }
-                    if (PlaybackStateMachine.shouldStopPlayerOnFocusLoss(focusChange) && player != null) {
-                        try {
-                            player.stop();
-                        } catch (Exception ignored) {}
+                    if (PlaybackStateMachine.shouldAbandonAudioFocusOnLoss(focusChange)
+                            || PlaybackStateMachine.shouldStopPlayerOnFocusLoss(focusChange)) {
+                        // 焦点与 HAL 一起让出, 并立重建标记: GAIN 时不能在 stopped player 上直接 start。
+                        releaseAudioChannel(true);
                     }
                     break;
                 case AudioManager.AUDIOFOCUS_LOSS_TRANSIENT:

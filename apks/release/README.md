@@ -680,3 +680,19 @@ zipalign 通过，Debug 签名 SHA-256 `ad0e44804142148625ce90427ce3832747c29b79
 
 同期将 Cloudflare Tunnel 从 2026.8.2 升级到 2026.11.2，4 条连接正常，公网音频 Range 请求
 连续 12 次返回 206。发布前线上清单备份为 `latest.json.bak-20261127-vc36`。
+
+## vc38 = 3.2.27 — 已构建（2026-12-06）
+
+包：`ZSpaceCarPlayer-3.2.27-code38-debug.apk`，3,158,936 B，构建于 2026-12-06 23:09（UTC+8），
+`sha256=b7c4a45961807a3d181f8a239050c7b4750f556f93a6216f34701b7cef2aa64d`。
+`aapt2` 核验 `versionCode=38`、`versionName=3.2.27`、`minSdk=18`、`targetSdk=28`；
+zipalign 通过，Debug 签名 SHA-256 `ad0e44804142148625ce90427ce3832747c29b795640cfb451745b44540af7eb`
+与 vc37 一致。`clean :app:testDebugUnitTest :app:assembleDebug`：494 项测试 0 失败。
+
+本版两项修复：功放唤醒去掉 ±1 probe + readback，只写一次 `setMusicVolume(currentVolume)`；
+主动暂停与永久失焦改为 abandon 焦点 + stop 播放器并从断点重建，prepare 期间按暂停也让出焦点，
+暂停态拖进度条记断点。5 项实车待验证见 `changelogs/3.2.27.md`，同值写入能否唤醒功放不作已验证结论。
+
+发布前线上清单备份为 `latest.json.bak-20261206-vc37`（容器内），清单 `notes` 按铁律留空。
+公网验收：清单第 1 次轮询即为 vc38/3.2.27；按 `apkUrl` 实下载 HTTP 200、3,158,936 B，
+Range 0-1023 返回 206 + `content-range: bytes 0-1023/3158936`；本地归档／公网下载件／清单三方 SHA-256 一致。

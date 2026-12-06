@@ -547,6 +547,25 @@ public class PlaybackStateMachineTest {
         Assert.assertFalse(PlaybackStateMachine.shouldAbandonAudioFocusOnLoss(-3));
     }
 
+    @Test
+    public void pauseReleaseTickKeepsBreakpointForResume() {
+        String trackId = "song-42";
+        int pausedAtMs = 60000;
+        // 暂停让出通道 -> 一次 progress tick: 断点必须留住
+        String observedId = PlaybackStateMachine.breakpointTrackIdAfterTick(true, trackId);
+        int observedMs = PlaybackStateMachine.breakpointPositionAfterTick(true, pausedAtMs);
+        Assert.assertEquals(pausedAtMs, PlaybackStateMachine.resumePositionForTrack(
+                trackId, observedId, observedMs, 200000));
+        // 没有让出通道的普通非出声 tick: 断点作废, 续播回 0
+        Assert.assertEquals(0, PlaybackStateMachine.resumePositionForTrack(trackId,
+                PlaybackStateMachine.breakpointTrackIdAfterTick(false, trackId),
+                PlaybackStateMachine.breakpointPositionAfterTick(false, pausedAtMs), 200000));
+        // 上一首的断点不得串到新曲目
+        Assert.assertEquals(0, PlaybackStateMachine.resumePositionForTrack("song-43",
+                observedId, observedMs, 200000));
+    }
+
+
     private PlaybackStateMachine readyToPlayWithFocus(PlaybackStateMachine.FocusState focus) {
         PlaybackStateMachine machine = new PlaybackStateMachine();
         machine.setDesiredPlayback(PlaybackStateMachine.DesiredPlayback.PLAY);

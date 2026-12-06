@@ -497,6 +497,21 @@ public final class PlaybackStateMachine {
     }
 
     /**
+     * progress tick 之后仍可用来续播的断点位置。
+     * 暂停让出通道期间 tick 不再出声, 但断点必须留住, 否则暂停几秒后点播会从 0 秒开始。
+     */
+    public static int breakpointPositionAfterTick(boolean pausedChannelReleased,
+                                                 int observedPositionMs) {
+        return pausedChannelReleased ? observedPositionMs : -1;
+    }
+
+    /** 与 {@link #breakpointPositionAfterTick} 同理, 保留或作废断点所属的曲目。 */
+    public static String breakpointTrackIdAfterTick(boolean pausedChannelReleased,
+                                                   String observedTrackId) {
+        return pausedChannelReleased ? observedTrackId : null;
+    }
+
+    /**
      * 串流错误后的处置。attemptsAlreadyUsed 为本曲已用掉的尝试次数。
      */
     public static StreamRetryAction streamRetryAction(boolean recoverable,

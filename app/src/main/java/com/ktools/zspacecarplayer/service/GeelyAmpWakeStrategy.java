@@ -19,7 +19,7 @@ public final class GeelyAmpWakeStrategy {
     static final long RETRY_WINDOW_MS = 20000L;
     /**
      * 用户刚动过音量后的静默期 (2026-09-11 实车 #5)。车机音量键长按会连发几十次
-     * VOLUME_DOWN, 这期间任何一次 probe 都会把音量写回 App 记住的旧值 —— 用户观感就是
+     * VOLUME_DOWN, 这期间任何一次重发都会把音量写回 App 记住的旧值 —— 用户观感就是
      * 「调低了但效果不明显 / 音量被 App 劫持」。静默期内唤醒一律让位。
      */
     static final long USER_INTENT_QUIET_MS = 1500L;
@@ -32,7 +32,7 @@ public final class GeelyAmpWakeStrategy {
      * 静音状态三态探测结果。UNKNOWN = 这台 ROM 上读不到静音标志。
      *
      * 旧实现把「读不到」当成「没静音」(fail-open), 是 #2/#3 的直接根因: 车机静音键只置
-     * 静音标志、不清零音量, getStreamVolume 仍 >0, 于是 probe 照做, 而定制 ROM 把
+     * 静音标志、不清零音量, getStreamVolume 仍 >0, 于是重发照做, 而定制 ROM 把
      * setStreamVolume 解释成「用户在调音量」, 隐式清掉静音标志 → 用户的静音被 App 关掉。
      * 现在 UNKNOWN 与 MUTED 一样按红线处理 (fail-safe): 拿不准就绝不动系统音量。
      */
@@ -57,9 +57,9 @@ public final class GeelyAmpWakeStrategy {
     interface UserVolumeIntent {
         /** 最近一次「非本 App 写入」的音量变化时刻 (elapsedRealtime); <0 表示从未观察到。 */
         long lastUserChangeAtMs();
-        /** probe 开始前调用: 让观察器把随后到达的 Settings 通知认作 App 自发, 不算用户意图。 */
+        /** 唤醒重发前调用: 让观察器把随后到达的 Settings 通知认作 App 自发, 不算用户意图。 */
         void notifyAppVolumeWriteStart();
-        /** probe 结束后调用, writtenVolume = App 最终留在系统里的音量值。 */
+        /** 唤醒重发后调用, writtenVolume = App 最终留在系统里的音量值。 */
         void notifyAppVolumeWriteEnd(int writtenVolume);
     }
 
@@ -85,7 +85,7 @@ public final class GeelyAmpWakeStrategy {
         WOKEN,
         /**
          * 被安全规则终态拦截: 系统音量为 0、静音标志已置位/读不到、用户刚改过音量、
-         * 同 key 超过重试窗口、或无法构造净零 probe。调用方不得重试。
+         * 同 key 超过重试窗口。调用方不得重试。
          */
         SKIPPED,
         /** 被 5000ms 限频窗口拦截: 窗口过后允许以同一 key 重试。 */
@@ -100,7 +100,7 @@ public final class GeelyAmpWakeStrategy {
     private long episodeFirstWakeAtMs;
     /**
      * 本 episode 已被用户音量意图封锁: 之后的 nudge 与跟进重试一律终态 SKIPPED。
-     * 只在「用户在两个非零音量之间改动过音量」或「probe 期间用户静音」时置位;
+     * 只在「用户在两个非零音量之间改动过音量」或「唤醒重发期间用户静音」时置位;
      * 用户解除静音 / 把音量从 0 抬起来时自动解除 (那一刻恰恰需要重新唤醒功放)。
      */
     private boolean episodeBlocked;
@@ -182,7 +182,7 @@ public final class GeelyAmpWakeStrategy {
      * 与 App 上次看到的音量对比 (用户改过就终态封锁本 episode)、用户按键静默期 (不抢旋钮)。
      * 但用户一解除静音 / 把音量从 0 抬起来, 封锁立即解除且重试窗口重新起算 —— 那一刻恰恰
      * 最需要唤醒功放 (车机物理静音解除后媒体通道会保持静默)。
-     * 唤醒对用户的净效果必须恒为零: 只在「用户当前音量」上做 +1/-1 再回落。
+     * 唤醒对用户的净效果必须恒为零: 原样重发用户当前音量, 不制造任何中间值。
      * Returns true only when a HAL volume nudge was issued.
      */
     public synchronized boolean wake(long wakeKey) {
@@ -224,7 +224,7 @@ public final class GeelyAmpWakeStrategy {
 
         if (lastWakeKey != wakeKey) {
             // 新 episode (起播/切歌/长暂停恢复): 解除上一轮的用户意图封锁, 并把音量基线
-            // 同步到用户此刻的值 —— 唤醒永远只在「用户当前音量」上做净零 probe。
+            // 同步到用户此刻的值 —— 唤醒永远原样重发用户此刻的音量。
             lastWakeKey = wakeKey;
             episodeFirstWakeAtMs = now;
             episodeBlocked = false;
@@ -253,18 +253,13 @@ public final class GeelyAmpWakeStrategy {
             return skip("retry window elapsed (" + (now - episodeFirstWakeAtMs) + "ms)");
         }
 
-        // 用户正在按音量键 (长按连发): 此刻 probe 必然与用户抢同一个旋钮, 这一跳直接让位。
+        // 用户正在按音量键 (长按连发): 此刻写入必然与用户抢同一个旋钮, 这一跳直接让位。
         // 不做终态封锁 —— 音量真的变了会由上面的基线对比拦下, 没变则下一跳照常唤醒。
         if (userIntent != null) {
             long lastUserChangeAtMs = userIntent.lastUserChangeAtMs();
             if (lastUserChangeAtMs >= 0 && now - lastUserChangeAtMs < USER_INTENT_QUIET_MS) {
                 return skip("user adjusted volume " + (now - lastUserChangeAtMs) + "ms ago");
             }
-        }
-
-        int probeVolume = currentVolume < maxVolume ? currentVolume + 1 : currentVolume - 1;
-        if (probeVolume <= 0 || probeVolume == currentVolume) {
-            return skip("no net-zero probe volume (cur=" + currentVolume + " max=" + maxVolume + ")");
         }
 
         if (!wakeLimiter.tryAcquire(now)) {
@@ -275,30 +270,24 @@ public final class GeelyAmpWakeStrategy {
             userIntent.notifyAppVolumeWriteStart();
         }
         try {
-            controller.setMusicVolume(probeVolume);
             controller.setMusicVolume(currentVolume);
         } finally {
             if (userIntent != null) {
                 userIntent.notifyAppVolumeWriteEnd(currentVolume);
             }
         }
-        // ROM 的 setStreamVolume 可能异步生效, 两次 set 之间竞态会让音量停在 probe 值。
-        // 这里只回收「我们自己留下的 probe 值」: 读到别的值说明用户此刻正在改音量,
-        // 一律不再写 —— App 绝不以任何理由重写用户刚设定的 STREAM_MUSIC 音量 (#5)。
+        // 重发后读回实际落地值, 仅用于基线与静音判定 —— 绝不因「读到别的值」再写回:
+        // 那说明用户此刻正在改音量, App 绝不以任何理由重写用户刚设定的 STREAM_MUSIC 音量 (#5)。
         int settled = controller.getMusicVolume();
-        if (settled == probeVolume) {
-            controller.setMusicVolume(currentVolume);
-            settled = controller.getMusicVolume();
-        }
-        // 基线跟着实际落地值走: 用户若在 probe 期间把音量压到 0, 基线也要记 0, 否则下一次
+        // 基线跟着实际落地值走: 用户若在重发期间把音量压到 0, 基线也要记 0, 否则下一次
         // 抬起来时识别不出「用户解除静音」, 就会拒绝唤醒 (那正是本策略存在的场景)。
         lastKnownVolume = Math.max(settled, 0);
-        MuteState afterProbe = controller.readMuteState();
-        lastObservedMute = afterProbe;
-        // probe 期间用户可能按了静音 / 把音量压到 0: 本 episode 不再打扰, 让位给用户
-        if (settled <= 0 || afterProbe != MuteState.UNMUTED) {
+        MuteState muteAfterWake = controller.readMuteState();
+        lastObservedMute = muteAfterWake;
+        // 重发期间用户可能按了静音 / 把音量压到 0: 本 episode 不再打扰, 让位给用户
+        if (settled <= 0 || muteAfterWake != MuteState.UNMUTED) {
             episodeBlocked = true;
-            Log.i(TAG, "User silenced during amp probe, no further nudge this episode");
+            Log.i(TAG, "User silenced during amp wake, no further nudge this episode");
         }
         return WakeResult.WOKEN;
     }
@@ -417,7 +406,7 @@ public final class GeelyAmpWakeStrategy {
                 Log.w(TAG, "Mute flag unreadable on this ROM (no isMasterMute/isStreamMute/"
                         + "IAudioService) -> amp wake stays disabled to protect user mute");
             } else {
-                Log.i(TAG, "Mute probes resolved: masterMute=" + (masterMuteRead != null)
+                Log.i(TAG, "Mute reads resolved: masterMute=" + (masterMuteRead != null)
                         + " streamMute=" + (streamMuteRead != null)
                         + " audioService=" + (audioService != null)
                         + " svcStreamMute=" + (serviceStreamMuteRead != null)
